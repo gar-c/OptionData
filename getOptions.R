@@ -2,9 +2,9 @@
 # SPX Option Data Scraper & Processor
 # Author: Gary Cunningham
 # ==============================
+setwd("C:/Users/gacun/")
 
-
-#load libraries
+#load packages
 library(data.table)
 library(httr)
 library(jsonlite)
@@ -16,21 +16,22 @@ library(purrr)
 library(broom)
 library(dplyr)
 library(arrow)
-#require(greeks) #need greeks package for Black Scholes calculation
+library(stringr)
+
 
 # ==============================
 # CONFIGURATION
 # ==============================
 
 #ticker values
-tickers <- c("_SPX","_VIX","ARM","QQQ","_RUT","SMCI","BABA","GLD","TLT","BA","MSTR","CRWD","AMD","NVDA","TSLA","NFLX","META","GME")
-#
-#base directory for saving Parquet files
-base_dir <- "C:/Users/Documents/GitHub/option_parquet_files"
+tickers <- c("_SPX","_VIX","_NDX","ARM","QQQ","_RUT","SMCI","BABA","GLD","TLT","BA","MSTR","CRWD","AMD","NVDA","TSLA","NFLX","META","GME")
 
-#Check directories exist for each ticker
+# Base directory for saving Parquet files
+base_dir <- "C:/Users/gacun/Documents/option_parquet_files"
+
+# Ensure directories exist for each ticker (excluding "_SPX")
 for (ticker in tickers) {
-  if (ticker != "_SPX") { #leaving it in its current directory not shown
+  if (ticker != "_SPX") {
     ticker_folder <- file.path(base_dir, ticker)
     if (!dir.exists(ticker_folder)) {
       dir.create(ticker_folder, recursive = TRUE)
@@ -38,9 +39,7 @@ for (ticker in tickers) {
     }
   }
 }
-# ==============================
-# FUNCTION: Fetch Options Data
-# ==============================
+
 # Loop over each ticker
 for (ticker in tickers) {
   print(paste("Processing:", ticker))
@@ -54,10 +53,6 @@ print(response$status_code)
 if (response$status_code == 200) {
   # Parse the JSON content
   data <- content(response, as = "parsed", type = "application/json")
-  
-# ==============================
-# FUNCTION: Extract Process & Clean Data
-# ==============================
   # Extract options data
   options_list <- data$data$options
   underlying <- data$data
@@ -68,6 +63,7 @@ if (response$status_code == 200) {
   options <- data.table()
 # Convert the entire list to a data.table directly
   options <- rbindlist(lapply(options_list, as.data.table), fill = TRUE)
+  options$code <- options$option 
   options$ds <- underlying$price_change
   options$pctds <- underlying$price_change_percent/100
   options$S <- underlying$close
@@ -76,86 +72,75 @@ if (response$status_code == 200) {
   options$highS <- underlying$high
   options$date <- as_date(underlying$last_trade_time)
   options$iv30 <- (underlying$iv30)/100
-  #fixing option code to account for the AM expirations and extra 00's and decimals in some tickers
-  cboe_scraper_cleaner <- function(text, ticker) {
-    if (ticker == "_SPX") {
-      replacements <- list(
-        "option" = "option_code",
-        "open_interest" = "open_int",
-        "000," = ",",
-        "C00" = "C",
-        "P00" = "P",
-        "P0" = "P",
-        "C0" = "C",
-        "SPX2" = "AM2"
-      )
-    } else {
-      replacements <- list(
-        "option" = "option_code",
-        "open_interest" = "open_int",
-        "000," = ",",
-        "C00" = "C",
-        "P00" = "P",
-        "P0" = "P",
-        "C0" = "C",
-        "2500" = "2.5",
-        "7500" = "7.5",
-        "10500" = "10.5",
-        "11500" = "11.5",
-        "13500" = "13.5",
-        "14500" = "14.5",
-        "15500" = "15.5",
-        "16500" = "16.5",
-        "17500" = "17.5",
-        "18500" = "18.5",
-        "19500" = "19.5",
-        "20500" = "20.5"
-      )
+#######################################################  
+  #create date labeled file name
+  file_label <- paste0(as_date(underlying$last_trade_time),ticker,"_options.csv")
+  # Save the data to a CSV file for further analysis
+  fwrite(options, file_label, row.names = FALSE)
+#######################################################  
+#extraction of actual option code
+  cboe_scraper_cleaner <- function(codes) {
+    # Initialize output vector
+    output <- character(length(codes))
+    
+    for (i in seq_along(codes)) {
+      match <- str_match(codes[i], "^([A-Z]+\\d{6})([CP])0*(\\d+)(000|500)$")
+      
+      if (any(is.na(match))) {
+        output[i] <- codes[i]  # preserve original if no match
+      } else {
+        prefix <- match[2]
+        cp     <- match[3]
+        base   <- match[4]
+        suffix <- if (match[5] == "500") ".5" else ""
+        output[i] <- paste0(prefix, cp, base, suffix)
+      }
     }
-    for (pattern in names(replacements)) {
-      replacement <- replacements[[pattern]]
-      text <- gsub(pattern, replacement, text, fixed = TRUE)
-    }
-    return(text)
+    
+    return(output)
   }
-#create date labeled file name
-file_label <- paste0(as_date(underlying$last_trade_time),ticker,"_options.csv")
-# Save the data to a CSV file for further analysis
-fwrite(options, file_label, row.names = FALSE)
-#read file and clean it
-scrape_file <- read_file(file_label)
 
+  options <- options %>% 
+  rename(option_code=option,
+         open_int=open_interest)
+  
+  # Apply SPX-specific fix: SPX2 → AM2 in option_code
+  if (ticker == "_SPX") {
+    options$option_code <- gsub("SPX2", "AM2", options$option_code, fixed = TRUE)
+  }
 
-cleaned_scrape <- cboe_scraper_cleaner(scrape_file,ticker)
-# Saving clean files and original csv for backups
-writeLines(cleaned_scrape, paste0("clean", file_label))
-rm(cleaned_scrape)
-#load clean data
-options <- fread(paste0("clean",file_label))
+  options$option_code <- cboe_scraper_cleaner(options$option_code)
+#########################################################  
 #add variables
-options <- options %>% 
-  select(-bid_size,-ask_size,-tick) %>% 
-  mutate(date = ymd(date),
-         exp = as.Date(sub("^.*(\\d{6}).*$", "\\1", option_code), format = "%y%m%d"),
-         K = as.numeric(sub("^.*[A-Z](\\d+\\.?\\d*)$", "\\1", option_code)),
-         isAM = if_else(
-           str_detect(option_code,"AM") == TRUE,
-           factor("AM"),
-           factor("PM")),
-         option = if_else(
-           str_detect(option_code,"C") == TRUE, 
-           factor("call"), 
-           factor("put")))
-options <- options %>% 
+
+  options <- options %>% 
+    select(-bid_size,-ask_size,-tick) %>% 
+    mutate(date = ymd(date),
+           exp = as.Date(sub("^.*(\\d{6}).*$", "\\1", option_code), format = "%y%m%d"),
+           K = as.numeric(str_extract(option_code, "\\d+\\.?\\d*$")), 
+           #K = as.numeric(sub("^.*[A-Z](\\d+\\.?\\d*)$", "\\1", option_code)),
+           isAM = if_else(
+             str_detect(option_code,"AM") == TRUE,
+             factor("AM"),
+             factor("PM")),
+           option = str_extract(option_code, "(?<=\\d{6})[CP]"),
+           .after = option_code)
+
+
+  options <- options %>% 
   mutate(option_code = as_factor(option_code),
-         mid = if_else(bid == 0, 0.5*(0.025 + ask), 0.5*(bid + ask)),
+         option = if_else(option=="C",
+                          factor("call"),
+                          factor("put")),
+         mid = if_else(bid == 0, 0.5*(0.025 + ask), 0.5*(bid + ask)), #so theres no NaNs
          bidaskspread = if_else(bid == 0, (ask - 0.025)/ask, (ask - bid)/ask),
          dte = as.numeric(exp - date),
          t = if_else(isAM != "AM",
                      (as.numeric(exp - date)/365),
                      (as.numeric(exp - date)/365) - (6.5/24/365)))
-#added columns for parity
-options <- options %>% 
+
+  #columns for put call parity operations
+  options <- options %>% 
   group_by(K,date,isAM,exp) %>%
   mutate(put = if_else(option == "put", mid, NA),
          call = if_else(option == "call", mid, NA),
@@ -177,21 +162,19 @@ options <- options %>%
          pct_chg = percent_change,
          last = last_trade_price) %>% 
   relocate(date,t,exp, K, S, mid, put, call, iv, .after = option_code)
-
+###############################
 #Put-Call Parity for implied interest rate & dividend yield
-ols <- options %>%
+###############################
+  ols <- options %>%
   ungroup() %>% 
   group_by(t) %>% #beta = implied discount factor
   summarize(beta = sum((K - mean(K, na.rm = TRUE)) * (p_c - mean(p_c, na.rm = TRUE))) / sum((K - mean(K, na.rm = TRUE))^2, na.rm = TRUE),
             alpha = mean(p_c, na.rm = TRUE) - beta * mean(K, na.rm = TRUE)) #S0*exp(-qt)
+  
+  options <- options %>% left_join(ols, keep = FALSE, by = "t")
+  rm(ols)
 
-options <- options %>% left_join(ols, keep = FALSE, by = "t")
-rm(ols)
-#backing out rates only works for European Options:
-
-#WILL NEED TO USE THE SPX IMPLIED DCF TO USE FOR THE VIX SINCE ITS GETTING 
-#STUCK TRYING TO CALCULATE WITH BAD BETAS
-if (ticker %in% c("_SPX","_RUT")) {
+  #backing out rates only works for European Options:
   #calculate for implied discount factors
   options <- options %>%
     ungroup() %>% 
@@ -208,8 +191,10 @@ if (ticker %in% c("_SPX","_RUT")) {
            Sask = K*exp(-r*t) + call_ask - put_bid,
            logK = log(K/f),
            .after = q)
-####  
-  #Use library(greeks) for BS implied vol function
+  ####  
+  if (ticker %in% c("_SPX","_RUT","_NDX","_VIX")) {
+  
+  #Use library(greeks) for quick BS implied vol function
   #Run as data.table to efficiently backout Black-Scholes Implied Vol from prices
   df <- data.table(options)
   rm(options)
@@ -280,46 +265,72 @@ if (ticker %in% c("_SPX","_RUT")) {
     mutate(bsdelta = if_else(option == "call", pnorm(d1), pnorm(d1) - 1),
            bsgamma = dnorm(d1)/(f*bsiv*sqrt(t)),
            .after = bs_put)
-  #df <- df %>%  mutate(bsgamma=dnorm(d1)/(S*bsiv*sqrt(t))) %>% select(-`dnorm(d1)/(S * bsiv * sqrt(t))`)
+
   df <- df %>% 
-    mutate(bstheta = if_else(option == "call",
-                             -exp(-r*t)*(f*bsiv*dnorm(d1)/(2*sqrt(t))) - (r*K*exp(-r*t)*pnorm(d2)) + r*f*exp(-r*t)*pnorm(d1),
-                             -exp(-r*t)*(f*bsiv*dnorm(d1)/(2*sqrt(t))) - (r*K*exp(-r*t)*pnorm(-d2)) - r*f*exp(-r*t)*pnorm(-d1)),
+    mutate(bstheta = (-f*exp(-r*t)*dnorm(d1)*bsiv)/(2*sqrt(t)),
            dollar_gamma = (K/(bsiv*sqrt(t)))*dnorm((log(f/K)/(bsiv*sqrt(t))) - bsiv*sqrt(t)*0.5), #black's model
            dollar_vanna = (log(K/f) + 0.5*(bsiv^2)*t)*(f*dnorm(d1)/(bsiv*sqrt(t))),
            dollar_volga = f*dnorm(d1)*(-d1)*(-log(f/K) + 0.5*(bsiv^2)*t),
            .after = dte)
   
+  df <- df %>% 
+    mutate(bs_delta = if_else(option=="call", exp(-r*t)*pnorm(d1), -exp(-r*t)*pnorm(-d1)),
+           bs_gamma = exp(-r*t)*(dnorm(d1)/(f*bsiv*sqrt(t))), #black's
+           bs_vega = exp(-r*t)*f*dnorm(d1)*sqrt(t)/100,
+           bs_vanna = -exp(-q*t)*dnorm(d1)*(d2/bsiv),
+           bs_charm = if_else(option == "call",
+                              (q*exp(-q*t)*pnorm(d1) - (exp(-q*t)*dnorm(d1)*((2*(r - q)*t) - (d2*bsiv*sqrt(t)))/(2*t*bsiv*sqrt(t))))/365,
+                              (-q*exp(-q*t)*pnorm(-d1) - (exp(-q*t)*dnorm(d1)*((2*(r - q)*t) - (d2*bsiv*sqrt(t)))/(2*t*bsiv*sqrt(t))))/365),
+           bs_theta = if_else(option=="call",
+                              ((-f*exp(-r*t)*dnorm(d1)*bsiv)/(2*sqrt(t))) - r*K*exp(-r*t)*pnorm(d2) + r*f*exp(-r*t)*pnorm(d1), 
+                              ((-f*exp(-r*t)*dnorm(d1)*bsiv)/(2*sqrt(t))) + r*K*exp(-r*t)*pnorm(-d2) - r*f*exp(-r*t)*pnorm(-d1)), 
+           .before = bstheta) %>% 
+    mutate(bs_zomma = (bs_gamma*((d1*d2 - 1)/bsiv))/100, 
+           bs_volga = (bs_vega*(d1*d2/bsiv)), #divide by 10000 for 1 point change
+           bs_veta = (bs_vega*((r - q) + ((r-q)*d1/(bsiv*sqrt(t)))
+                               - ((1 + d1*d2)/(2*t))))/36500, #divide by 36500
+           bs_speed = (-bs_gamma*(1 + (d1/(bsiv*sqrt(t)))))/f, #speed is in percent
+           bs_ultima = (bs_volga*(1/bsiv)*((d1*d2) - (d1/d2) - (d2/d1) - 1))/1000000,
+           .after = bstheta)
+  
+  df <- df %>% 
+    mutate(cash_gamma = bs_gamma*(S^2),
+           cash_vanna = bs_vanna*S*bsiv,
+           cash_volga = bs_volga*bsiv*bsiv*100,
+           .after = dollar_volga)
+  ##########################################
   #GVV implied moments extraction
+  ##########################################
   set.seed(999)
-  #GVV method no intercept, can add higher moments
+  #GVV method no intercept fits best, can add higher moments
+  #
   gvv <- df %>% 
     filter(t > 0, !is.na(bsiv)) %>% 
-    nest_by(t) %>% 
+    nest_by(t,exp) %>% 
     mutate(fitgvv = list(lm(-bstheta ~ I(0.5*dollar_gamma) + 
                               dollar_vanna + I(dollar_volga*0.5) - 1, data = data))) %>% 
     reframe(tidy(fitgvv)) %>% 
-    pivot_wider(id_cols = t, names_from = term, values_from = estimate) %>% 
+    pivot_wider(id_cols = c(t,exp), names_from = term, values_from = estimate) %>% 
     rename(return_var = `I(0.5 * dollar_gamma)`, #underlying_return_variance
-           spotvol_cov = dollar_vanna, #option_volatility_and_underlying_return_covariance
-           implvol_var = `I(dollar_volga * 0.5)`) %>%  #variance of the option volatility
+           spotvol_cov = dollar_vanna, #option_volatility_and_underlying_return_covariance_rate
+           implvol_var = `I(dollar_volga * 0.5)`) %>%  #variance rate of the option volatility
     mutate(return_vol = sqrt(abs(return_var)),
            implvol_vol = sqrt(abs(implvol_var)),
            implied_corr = spotvol_cov/(2*return_vol*implvol_vol)) #implied correlation between spot returns and vol returns
   #Join to main table
   df <- df %>%
-    left_join(gvv, keep = FALSE, relationship = "many-to-many", by = "t") %>% 
+    left_join(gvv, keep = FALSE, relationship = "many-to-many", by = c("t","exp")) %>% 
     relocate(return_var:implied_corr, .after = bsiv)
   
   rm(gvv)
-  
+  #implied vol curve for each maturity
   df <- df %>% 
-    mutate(fitgvv = sqrt(abs(return_var + 2*implied_corr*return_vol*implvol_vol*log(K/f) + implvol_var*(log(K/f)^2))), #extrapolated implied vol
+    mutate(fitgvv = (sqrt(abs(return_var + 2*implied_corr*return_vol*implvol_vol*log(K/f) + implvol_var*(log(K/f)^2)))), #extrapolated implied vol
            implied_variance = return_var + 2*implied_corr*return_vol*implvol_vol*log(K/f) + implvol_var*(log(K/f)^2), #extrapolated implied variance
            .after = option_code) %>% 
-    mutate(x = (log(K/f) - 0.5*(fitgvv^2)*t)/(fitgvv*sqrt(t)),
-           z = (log(K/f) + 0.5*(fitgvv^2)*t),
-           z_ = log(K/f) - 0.5*(fitgvv^2)*t) 
+    mutate(x = (log(K/f) - 0.5*(bsiv^2)*t)/(bsiv*sqrt(t)),
+           z = (log(K/f) + 0.5*(bsiv^2)*t),
+           z_ = log(K/f) - 0.5*(bsiv^2)*t) 
   
   df <- df %>% relocate(bsiv,t,K,S,f,r,q:implied_corr,.after = fitgvv)
   
@@ -336,25 +347,12 @@ if (ticker %in% c("_SPX","_RUT")) {
     mutate(ivs = fitgvv^2 - atmgvv^2,
            .after = fitgvv)
   
-  df <- df %>% 
-    mutate(dd1 = (log(f/K) + ((0.5*fitgvv*fitgvv)*t))/(fitgvv * sqrt(t)), #bms formula
-           dd2 = d1 - (fitgvv * sqrt(t))) %>% 
-    mutate(gvv_call = exp(-r*t)*(f*pnorm(dd1) - K*pnorm(dd2)), #gvv's call
-           gvv_put = exp(-r*t)*(K*pnorm(-dd2) - f*pnorm(-dd1)), #gvv's put
-           .after = call) %>% 
-    mutate(gvvdelta = if_else(option == "call", pnorm(d1), pnorm(d1) - 1),
-           gvvgamma = dnorm(d1)/(f*bsiv*sqrt(t)),
-           .after = bsgamma) 
-  df <- df %>% relocate(call,gvv_call,bs_call,put, gvv_put, bs_put, .after = option_code)
-  
   df <- df %>% mutate(part = sub("[CP]\\d+$", "", option_code))
   
   df <- df %>% 
     mutate(option_code = as.character(option_code)) %>% 
     group_by(part)
-# ==============================
-# FUNCTION: Save Data
-# ==============================
+  
   #save the processed data as a Parquet file
   parquet_file_name <- paste0(as_date(underlying$last_trade_time), ticker, "_options.parquet")
   write_parquet(df, parquet_file_name)
@@ -364,13 +362,13 @@ if (ticker %in% c("_SPX","_RUT")) {
     write_dataset(df, 
                   partitioning = c("date","part"), 
                   existing_data_behavior = "delete_matching", 
-                  path = "path")
+                  path = "C:/Users/gacun/Documents/Project_Equity_Index/GEX_SHINY/GVV_Cost_Framework")
     rm(df)
   }else{
     rm(df)
   }
 }else{
-  #save the other tickers processed data to target folder as a Parquet file
+  #save the processed data as a Parquet file
   parquet_file_name <- paste0(as_date(underlying$last_trade_time), ticker, "_options.parquet")
   save_path <- file.path(base_dir, ticker, parquet_file_name)
   write_parquet(options, save_path)
@@ -378,7 +376,7 @@ if (ticker %in% c("_SPX","_RUT")) {
 
 
 # Clean up objects to free memory
-rm(options_list, data, response, scrape_file)
+rm(options_list, data, response)
 gc()
 
 # Small delay to prevent overloading the server
@@ -391,3 +389,6 @@ Sys.sleep(1)
 }
 
 quit(save = "no")
+
+#### A grid of the GVV calculated implied volatilities and log moneyness results the vol surface 
+    
